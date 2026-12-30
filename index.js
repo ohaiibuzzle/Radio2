@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { Client, GatewayIntentBits } from 'discord.js';
 import {
@@ -17,6 +18,8 @@ const AUDIO = /\.(mp3|m4a|aac|flac|wav|ogg|opus|webm|mka|mp4)$/i;
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
 const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
 let index = 0;
+// Clamped to the voice channel's bitrate; 128k is already transparent for Opus music.
+let bitrateKbps = 96;
 
 // Re-read the folder every round so added/removed files are picked up without a restart.
 function playNext() {
@@ -30,7 +33,7 @@ function playNext() {
   // ffmpeg encodes straight to Ogg/Opus so no JS opus encoder is needed.
   const ffmpeg = spawn('ffmpeg', [
     '-loglevel', 'error', '-i', join(musicDir, file),
-    '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '128k', '-f', 'ogg', 'pipe:1',
+    '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', `${bitrateKbps}k`, '-f', 'ogg', 'pipe:1',
   ], { stdio: ['ignore', 'pipe', 'inherit'] });
   player.play(createAudioResource(ffmpeg.stdout, { inputType: StreamType.OggOpus }));
 }
@@ -38,7 +41,10 @@ function playNext() {
 player.on(AudioPlayerStatus.Idle, playNext);
 player.on('error', (err) => console.error('Player error:', err.message));
 
-function connect(guild) {
+async function connect(guild) {
+  const channel = guild.channels.cache.get(config.channelId)
+    ?? await guild.channels.fetch(config.channelId).catch(() => null);
+  if (channel?.bitrate) bitrateKbps = Math.max(8, Math.min(128, Math.floor(channel.bitrate / 1000)));
   const connection = joinVoiceChannel({
     guildId: guild.id,
     channelId: config.channelId,
@@ -60,10 +66,17 @@ function connect(guild) {
   });
 }
 
+const healthPort = Number(process.env.PORT ?? 8080);
+createServer((req, res) => {
+  if (req.url !== '/health') return res.writeHead(404).end();
+  const ready = client.isReady();
+  res.writeHead(ready ? 200 : 503, { 'content-type': 'text/plain' }).end(ready ? 'ok' : 'not ready');
+}).listen(healthPort, () => console.log(`Healthcheck on :${healthPort}/health`));
+
 client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   const guild = await client.guilds.fetch(config.guildId);
-  connect(guild);
+  await connect(guild);
   playNext();
 });
 
